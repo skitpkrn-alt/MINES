@@ -1,11 +1,14 @@
 package dev.quantum.cutscene.server;
 
+import com.mojang.brigadier.arguments.DoubleArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import dev.quantum.cutscene.QuantumCutscene;
 import dev.quantum.cutscene.net.Net;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.SharedSuggestionProvider;
+import net.minecraft.commands.arguments.EntityArgument;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
@@ -45,11 +48,14 @@ public final class ServerCutscene {
         long size;
         RandomAccessFile file;
         boolean preparing, playing;
+        /** true = เล่นให้ทุกคน คนเข้าใหม่ได้ดูด้วย */
+        boolean everyone;
         long playStart;
         final Map<UUID, Viewer> viewers = new HashMap<>();
     }
 
-    private static Session current;
+    /** หลายคัตซีนเล่นพร้อมกันได้ แต่ผู้เล่นหนึ่งคนอยู่ได้แค่อันเดียว */
+    private static final Map<UUID, Session> SESSIONS = new LinkedHashMap<>();
 
     private static Path folder() {
         Path dir = FMLPaths.GAMEDIR.get().resolve("cutscenes");
@@ -81,7 +87,34 @@ public final class ServerCutscene {
                 .then(Commands.literal("play")
                         .then(Commands.argument("file", StringArgumentType.greedyString())
                                 .suggests((c, b) -> SharedSuggestionProvider.suggest(videos(), b))
-                                .executes(c -> play(c.getSource(), StringArgumentType.getString(c, "file")))))
+                                .executes(c -> play(c.getSource(), null, StringArgumentType.getString(c, "file")))))
+                .then(Commands.literal("playto")
+                        .then(Commands.argument("targets", EntityArgument.players())
+                                .then(Commands.argument("file", StringArgumentType.greedyString())
+                                        .suggests((c, b) -> SharedSuggestionProvider.suggest(videos(), b))
+                                        .executes(c -> play(c.getSource(), EntityArgument.getPlayers(c, "targets"),
+                                                StringArgumentType.getString(c, "file"))))))
+                .then(Commands.literal("near")
+                        .then(Commands.argument("radius", DoubleArgumentType.doubleArg(1, 1000))
+                                .then(Commands.argument("file", StringArgumentType.greedyString())
+                                        .suggests((c, b) -> SharedSuggestionProvider.suggest(videos(), b))
+                                        .executes(c -> near(c.getSource(), DoubleArgumentType.getDouble(c, "radius"),
+                                                StringArgumentType.getString(c, "file"))))))
+                .then(Commands.literal("trigger")
+                        .then(Commands.literal("add")
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .then(Commands.argument("radius", DoubleArgumentType.doubleArg(1, 1000))
+                                                .then(mode("once", false))
+                                                .then(mode("repeat", true)))))
+                        .then(Commands.literal("remove")
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests((c, b) -> SharedSuggestionProvider.suggest(Triggers.get(c.getSource().getServer()).all.keySet(), b))
+                                        .executes(c -> edit(c.getSource(), StringArgumentType.getString(c, "name"), true))))
+                        .then(Commands.literal("reset")
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests((c, b) -> SharedSuggestionProvider.suggest(Triggers.get(c.getSource().getServer()).all.keySet(), b))
+                                        .executes(c -> edit(c.getSource(), StringArgumentType.getString(c, "name"), false))))
+                        .then(Commands.literal("list").executes(c -> listTriggers(c.getSource()))))
                 .then(Commands.literal("url")
                         .then(Commands.argument("link", StringArgumentType.greedyString())
                                 .executes(c -> url(c.getSource(), StringArgumentType.getString(c, "link")))))
@@ -99,37 +132,133 @@ public final class ServerCutscene {
                 })));
     }
 
-    private static int play(CommandSourceStack source, String name) {
+    private static LiteralArgumentBuilder<CommandSourceStack> mode(String label, boolean repeat) {
+        return Commands.literal(label)
+                .then(Commands.argument("file", StringArgumentType.greedyString())
+                        .suggests((c, b) -> SharedSuggestionProvider.suggest(videos(), b))
+                        .executes(c -> addTrigger(c.getSource(), StringArgumentType.getString(c, "name"),
+                                DoubleArgumentType.getDouble(c, "radius"), repeat, StringArgumentType.getString(c, "file"))));
+    }
+
+    private static Path resolve(String name) {
         Path dir = folder().toAbsolutePath().normalize();
         Path path = dir.resolve(name).normalize();
-        if (!path.startsWith(dir) || !Files.isRegularFile(path) || !isVideo(name)) {
+        return path.startsWith(dir) && Files.isRegularFile(path) && isVideo(name) ? path : null;
+    }
+
+    private static int addTrigger(CommandSourceStack source, String name, double radius, boolean repeat, String file) {
+        if (resolve(file) == null) {
+            source.sendFailure(Component.literal("ไม่พบวิดีโอ: " + file));
+            return 0;
+        }
+        Triggers data = Triggers.get(source.getServer());
+        Triggers.Trigger t = new Triggers.Trigger();
+        t.name = name;
+        t.file = file;
+        t.radius = radius;
+        t.repeat = repeat;
+        t.dimension = source.getLevel().dimension().location().toString();
+        t.x = source.getPosition().x;
+        t.y = source.getPosition().y;
+        t.z = source.getPosition().z;
+        data.all.put(name, t);
+        data.setDirty();
+        source.sendSuccess(() -> Component.literal("ตั้งจุด " + name + " ตรงนี้แล้ว รัศมี " + radius + " บล็อก"), true);
+        return 1;
+    }
+
+    private static int edit(CommandSourceStack source, String name, boolean remove) {
+        Triggers data = Triggers.get(source.getServer());
+        Triggers.Trigger t = data.all.get(name);
+        if (t == null) {
+            source.sendFailure(Component.literal("ไม่มีจุดชื่อ " + name));
+            return 0;
+        }
+        if (remove) data.all.remove(name);
+        t.seen.clear();
+        t.inside.clear();
+        data.setDirty();
+        source.sendSuccess(() -> Component.literal((remove ? "ลบจุด " : "รีเซ็ตจุด ") + name + " แล้ว"), true);
+        return 1;
+    }
+
+    private static int listTriggers(CommandSourceStack source) {
+        Collection<Triggers.Trigger> all = Triggers.get(source.getServer()).all.values();
+        if (all.isEmpty()) source.sendSuccess(() -> Component.literal("ยังไม่มีจุดคัตซีน"), false);
+        for (Triggers.Trigger t : all) {
+            String text = String.format(Locale.ROOT, "%s: %s ที่ %.0f %.0f %.0f รัศมี %.0f (%s)",
+                    t.name, t.file, t.x, t.y, t.z, t.radius, t.repeat ? "repeat" : "once");
+            source.sendSuccess(() -> Component.literal(text), false);
+        }
+        return all.size();
+    }
+
+    private static int near(CommandSourceStack source, double radius, String file) {
+        List<ServerPlayer> targets = source.getLevel().players().stream()
+                .filter(p -> p.position().distanceToSqr(source.getPosition()) <= radius * radius)
+                .toList();
+        if (targets.isEmpty()) {
+            source.sendFailure(Component.literal("ไม่มีผู้เล่นในระยะ"));
+            return 0;
+        }
+        return play(source, targets, file);
+    }
+
+    /** targets เป็น null = ทุกคน */
+    private static int play(CommandSourceStack source, Collection<ServerPlayer> targets, String name) {
+        Path path = resolve(name);
+        if (path == null) {
             source.sendFailure(Component.literal("ไม่พบวิดีโอ: " + name));
             return 0;
         }
-        stop();
+        begin(source.getServer(), path, name, targets);
+        source.sendSuccess(() -> Component.literal("กำลังเตรียมไฟล์ " + name + " ..."), true);
+        return 1;
+    }
+
+    private static void begin(MinecraftServer server, Path path, String name, Collection<ServerPlayer> targets) {
         Session s = new Session();
         s.name = name;
         s.preparing = true;
-        current = s;
-        MinecraftServer server = source.getServer();
-        source.sendSuccess(() -> Component.literal("กำลังเตรียมไฟล์ " + name + " ..."), true);
+        s.everyone = targets == null;
+        if (s.everyone) stop();
+        Collection<ServerPlayer> chosen = s.everyone ? server.getPlayerList().getPlayers() : targets;
+        // จองผู้เล่นไว้ก่อน จะได้ไม่โดนจุดอื่นเด้งซ้อนระหว่างเตรียมไฟล์
+        for (ServerPlayer p : chosen) {
+            release(server, p.getUUID());
+            s.viewers.put(p.getUUID(), new Viewer());
+        }
+        SESSIONS.put(s.id, s);
 
         // คำนวณ hash นอกเธรดหลัก ไฟล์ใหญ่จะได้ไม่ทำเซิร์ฟเวอร์ค้าง
         CompletableFuture.supplyAsync(() -> sha256(path)).whenComplete((hash, error) -> server.execute(() -> {
-            if (current != s) return;
+            if (SESSIONS.get(s.id) != s) return;
             try {
                 if (error != null) throw new IOException(error);
                 s.file = new RandomAccessFile(path.toFile(), "r");
                 s.size = s.file.length();
                 s.hash = hash;
                 s.preparing = false;
-                server.getPlayerList().getPlayers().forEach(p -> offer(s, p));
+                for (UUID id : List.copyOf(s.viewers.keySet())) {
+                    ServerPlayer p = server.getPlayerList().getPlayer(id);
+                    if (p != null) offer(s, p);
+                }
             } catch (IOException e) {
-                source.sendFailure(Component.literal("อ่านไฟล์ไม่ได้: " + e.getMessage()));
-                stop();
+                server.getPlayerList().broadcastSystemMessage(
+                        Component.literal("[Cutscene] อ่านไฟล์ไม่ได้: " + name), false);
+                end(server, s);
             }
         }));
-        return 1;
+    }
+
+    /** ดึงผู้เล่นออกจากคัตซีนอันเก่า */
+    private static void release(MinecraftServer server, UUID player) {
+        for (Session s : SESSIONS.values()) {
+            if (s.viewers.remove(player) != null) {
+                ServerPlayer p = server.getPlayerList().getPlayer(player);
+                if (p != null) Net.toPlayer(p, new Net.Stop(s.id));
+            }
+        }
     }
 
     private static int url(CommandSourceStack source, String link) {
@@ -145,7 +274,8 @@ public final class ServerCutscene {
         Session s = new Session();
         s.name = "url";
         s.url = link;
-        current = s;
+        s.everyone = true;
+        SESSIONS.put(s.id, s);
         source.getServer().getPlayerList().getPlayers().forEach(p -> offer(s, p));
         source.sendSuccess(() -> Component.literal("กำลังเปิดลิงก์ให้ทุกคน"), true);
         return 1;
@@ -157,13 +287,14 @@ public final class ServerCutscene {
     }
 
     private static int forceStart(CommandSourceStack source) {
-        Session s = current;
-        if (s == null || s.preparing || s.playing || s.viewers.values().stream().noneMatch(v -> v.ready)) {
-            source.sendFailure(Component.literal("ยังไม่มีอะไรให้เริ่ม"));
-            return 0;
+        int count = 0;
+        for (Session s : SESSIONS.values()) {
+            if (s.preparing || s.playing || s.viewers.values().stream().noneMatch(v -> v.ready)) continue;
+            start(s, source.getServer());
+            count++;
         }
-        start(s, source.getServer());
-        return 1;
+        if (count == 0) source.sendFailure(Component.literal("ยังไม่มีอะไรให้เริ่ม"));
+        return count;
     }
 
     private static void start(Session s, MinecraftServer server) {
@@ -176,8 +307,8 @@ public final class ServerCutscene {
     }
 
     public static void onStatus(ServerPlayer player, Net.Status msg) {
-        Session s = current;
-        if (s == null || !s.id.equals(msg.session())) return;
+        Session s = SESSIONS.get(msg.session());
+        if (s == null) return;
         Viewer v = s.viewers.get(player.getUUID());
         if (v == null) return;
         long offset = Math.max(0, Math.min(msg.offset(), s.size));
@@ -203,10 +334,14 @@ public final class ServerCutscene {
 
     @SubscribeEvent
     public static void tick(TickEvent.ServerTickEvent event) {
-        Session s = current;
-        if (event.phase != TickEvent.Phase.END || s == null || s.preparing) return;
+        if (event.phase != TickEvent.Phase.END) return;
         MinecraftServer server = event.getServer();
+        if (server.getTickCount() % 10 == 0) checkTriggers(server);
+        for (Session s : List.copyOf(SESSIONS.values())) advance(server, s);
+    }
 
+    private static void advance(MinecraftServer server, Session s) {
+        if (s.preparing) return;
         try {
             for (Map.Entry<UUID, Viewer> e : s.viewers.entrySet()) {
                 Viewer v = e.getValue();
@@ -221,24 +356,59 @@ public final class ServerCutscene {
                 }
             }
         } catch (IOException e) {
-            stop();
+            end(server, s);
             return;
         }
 
         if (s.viewers.isEmpty()) {
-            stop();
+            end(server, s);
         } else if (!s.playing && s.viewers.values().stream().allMatch(v -> v.ready)) {
             start(s, server);
         } else if (s.playing && s.viewers.values().stream().allMatch(v -> v.done)) {
-            stop();
+            end(server, s);
+        }
+    }
+
+    private static boolean watching(UUID player) {
+        return SESSIONS.values().stream().anyMatch(s -> {
+            Viewer v = s.viewers.get(player);
+            return v != null && !v.done;
+        });
+    }
+
+    private static void checkTriggers(MinecraftServer server) {
+        Triggers data = Triggers.get(server);
+        for (Triggers.Trigger t : data.all.values()) {
+            List<ServerPlayer> entered = new ArrayList<>();
+            for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+                UUID id = p.getUUID();
+                boolean in = p.level().dimension().location().toString().equals(t.dimension)
+                        && p.distanceToSqr(t.x, t.y, t.z) <= t.radius * t.radius;
+                if (!in) {
+                    t.inside.remove(id);
+                } else if (!t.inside.contains(id) && !watching(id)) {
+                    t.inside.add(id);
+                    if (t.repeat || !t.seen.contains(id)) entered.add(p);
+                }
+            }
+            if (entered.isEmpty()) continue;
+            Path path = resolve(t.file);
+            if (path == null) continue;
+            if (!t.repeat) {
+                entered.forEach(p -> t.seen.add(p.getUUID()));
+                data.setDirty();
+            }
+            begin(server, path, t.file, entered);
         }
     }
 
     public static void stop() {
-        Session s = current;
-        if (s == null) return;
-        current = null;
         MinecraftServer server = net.minecraftforge.server.ServerLifecycleHooks.getCurrentServer();
+        for (Session s : List.copyOf(SESSIONS.values())) end(server, s);
+    }
+
+    private static void end(MinecraftServer server, Session s) {
+        SESSIONS.remove(s.id);
         if (server != null) {
             for (UUID id : s.viewers.keySet()) {
                 ServerPlayer p = server.getPlayerList().getPlayer(id);
@@ -253,12 +423,17 @@ public final class ServerCutscene {
 
     @SubscribeEvent
     public static void join(PlayerEvent.PlayerLoggedInEvent event) {
-        if (current != null && !current.preparing && event.getEntity() instanceof ServerPlayer p) offer(current, p);
+        if (!(event.getEntity() instanceof ServerPlayer p)) return;
+        for (Session s : SESSIONS.values()) {
+            if (!s.everyone) continue;
+            if (s.preparing) s.viewers.put(p.getUUID(), new Viewer());
+            else offer(s, p);
+        }
     }
 
     @SubscribeEvent
     public static void leave(PlayerEvent.PlayerLoggedOutEvent event) {
-        if (current != null) current.viewers.remove(event.getEntity().getUUID());
+        SESSIONS.values().forEach(s -> s.viewers.remove(event.getEntity().getUUID()));
     }
 
     @SubscribeEvent
